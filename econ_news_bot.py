@@ -6,7 +6,10 @@ sends them to DeepSeek AI to select the most important 10, and
 emails a digest with English commentary and CEFR C1-C2 vocabulary
 (with Japanese translations).
 
-Twitter data source: TwitterAPI.io  ($0.15 per 1,000 tweets)
+Twitter data source: one page per account from a compatible timeline endpoint.
+For Blipbird, set TWITTERAPI_BASE_URL=https://api.blipbird.com and supply
+BLIPBIRD_API_KEY instead of TWITTERAPI_KEY. Live pages can incur a minimum
+charge even if no tweets pass the local filters.
 AI:                  DeepSeek        ($0.28 / 1M input, $0.42 / 1M output)
 
 The list of accounts to follow is stored in twitter_accounts.txt.
@@ -28,6 +31,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from dateutil import parser as date_parser
@@ -68,9 +72,7 @@ INCLUDE_REPLIES = os.getenv("INCLUDE_REPLIES", "false").lower() == "true"
 # How far back to keep tweets (in hours). Older tweets are dropped.
 LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "14"))
 
-# Delay between TwitterAPI.io requests (in seconds).
-# Free tier: 1 request per 5 seconds. Set to 6 for safety margin.
-# Paid tier: can lower to 0.2 or less.
+# Delay between timeline requests (in seconds).
 REQUEST_DELAY_SECONDS = float(os.getenv("REQUEST_DELAY_SECONDS", "6.0"))
 
 # Cap on tweets sent to AI (keeps prompt size and cost bounded).
@@ -165,6 +167,19 @@ def load_accounts() -> list[str]:
 # TwitterAPI.io fetching
 # ---------------------------------------------------------------------------
 
+def _timeline_key() -> str:
+    base = TWITTERAPI_BASE_URL.rstrip("/")
+    name = "TWITTERAPI_KEY"
+    if (urlsplit(base).hostname or "").rstrip(".") == "api.blipbird.com":
+        if base.lower() != "https://api.blipbird.com":
+            raise RuntimeError("Use https://api.blipbird.com as TWITTERAPI_BASE_URL.")
+        name = "BLIPBIRD_API_KEY"
+    key = os.environ.get(name, "").strip()
+    if not key:
+        raise RuntimeError(f"{name} is required for the configured timeline source.")
+    return key
+
+
 def _parse_iso_datetime(s: str) -> datetime | None:
     if not s:
         return None
@@ -239,35 +254,38 @@ def _extract_tweet(raw: dict, fallback_username: str) -> Tweet | None:
 
 def fetch_user_tweets(api_key: str, username: str, cutoff: datetime) -> list[Tweet]:
     """Fetch the latest tweets from one account, filtered to cutoff time."""
-    url = TWITTERAPI_BASE_URL + TWITTERAPI_ENDPOINT
+    base = TWITTERAPI_BASE_URL.rstrip("/")
+    url = base + TWITTERAPI_ENDPOINT
     headers = {"X-API-Key": api_key}
     params = {"userName": username}
 
-    try:
-        resp = requests.get(url, headers=headers, params=params, timeout=30)
-    except requests.RequestException as e:
-        log.warning("  @%s: request failed: %s", username, e)
-        return []
-
-    if resp.status_code == 401:
-        raise RuntimeError(
-            "TwitterAPI.io rejected the API key (401). "
-            "Check the TWITTERAPI_KEY secret."
-        )
-    if resp.status_code == 402 or "insufficient" in resp.text.lower():
-        raise RuntimeError(
-            "TwitterAPI.io balance is exhausted. "
-            "Top up at https://twitterapi.io."
-        )
-    if resp.status_code == 429:
-        # Rate limited. Wait and retry once.
+    for attempt in range(2):
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=30,
+                                allow_redirects=False)
+        except requests.RequestException as e:
+            log.warning("  @%s: request failed: %s", username, e)
+            return []
+        if resp.status_code != 429 or attempt:
+            break
         log.info("  @%s: rate limited, waiting 7s and retrying...", username)
         time.sleep(7)
-        try:
-            resp = requests.get(url, headers=headers, params=params, timeout=30)
-        except requests.RequestException as e:
-            log.warning("  @%s: retry failed: %s", username, e)
-            return []
+
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError("Timeline redirect refused. Check TWITTERAPI_BASE_URL.")
+    if resp.status_code == 410 and base.lower() == "https://api.twitterapi.io":
+        raise RuntimeError(
+            "TwitterAPI.io has shut down (HTTP 410). Retrying or replacing the key "
+            "will not restore it. Configure a compatible timeline source or pause the digest."
+        )
+    if resp.status_code == 401 or (
+        resp.status_code == 403 and base.lower() == "https://api.blipbird.com"
+    ):
+        raise RuntimeError("Timeline authentication failed. Check the configured source and key.")
+    if resp.status_code == 402 or (
+        resp.status_code >= 400 and "insufficient" in resp.text.lower()
+    ):
+        raise RuntimeError("Check the balance for the configured timeline source.")
     if resp.status_code != 200:
         log.warning("  @%s: HTTP %d: %s", username, resp.status_code, resp.text[:200])
         return []
@@ -316,13 +334,7 @@ def fetch_user_tweets(api_key: str, username: str, cutoff: datetime) -> list[Twe
 
 def fetch_all_tweets() -> list[Tweet]:
     """Fetch tweets from every account in the list."""
-    api_key = os.environ.get("TWITTERAPI_KEY")
-    if not api_key:
-        raise RuntimeError(
-            "TWITTERAPI_KEY environment variable is required. "
-            "Get one at https://twitterapi.io"
-        )
-
+    api_key = _timeline_key()
     accounts = load_accounts()
     cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
     log.info("Fetching tweets since %s from %d accounts...",
@@ -333,9 +345,6 @@ def fetch_all_tweets() -> list[Tweet]:
         log.info("[%d/%d] Fetching @%s", i, len(accounts), username)
         tweets = fetch_user_tweets(api_key, username, cutoff)
         all_tweets.extend(tweets)
-        # TwitterAPI.io free tier limits requests to 1 every 5 seconds.
-        # Sleep 6s to stay safely under that. Paid plans allow ~1000 QPS,
-        # so lower this via REQUEST_DELAY_SECONDS if you upgrade.
         if i < len(accounts):
             time.sleep(REQUEST_DELAY_SECONDS)
 
